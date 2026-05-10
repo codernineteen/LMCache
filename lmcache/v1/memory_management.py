@@ -491,6 +491,21 @@ class TensorMemoryObj(MemoryObj):
         # Calculate the prefix sum of the group sizes
         # If there are two groups, the prefix sum will be
         # [0, size_of_group_1, size_of_group_1 + size_of_group_2]
+        self.group_prefix_sum: list[int] = []
+        self._recompute_group_prefix_sum()
+
+    def _recompute_group_prefix_sum(self) -> None:
+        """
+        Rebuild the group_prefix_sum cache from current self.meta.
+
+        Most callers create a TensorMemoryObj and never mutate its metadata,
+        so the constructor's one-shot computation is enough. Paged
+        allocators that reuse a free block for a partial chunk must call
+        this after writing new shapes/dtypes/fmt onto self.meta — otherwise
+        the cached prefix sum still reflects the previous (full-size)
+        chunk and downstream byte-offset math addresses bytes past the
+        actual buffer.
+        """
         self.group_prefix_sum = [0]
         if self.meta.shapes is not None and self.meta.dtypes is not None:
             size_in_bytes = 0
@@ -1661,6 +1676,9 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
         free_block.meta.dtypes = dtypes
         free_block.meta.fmt = fmt
         free_block.meta.ref_count = 1
+        # Block reuse mutated metadata in place — refresh the prefix-sum
+        # cache that TensorMemoryObj computed against the previous shapes.
+        free_block._recompute_group_prefix_sum()
 
         if shapes != self.shapes:
             size_in_bytes = get_size_bytes(shapes, dtypes)
@@ -1713,6 +1731,9 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
             free_block.meta.dtypes = dtypes
             free_block.meta.fmt = fmt
             free_block.meta.ref_count = 1
+            # See allocate(): refresh group_prefix_sum after in-place
+            # metadata mutation so partial-chunk reuse stays correct.
+            free_block._recompute_group_prefix_sum()
 
             if shapes != self.shapes:
                 size_in_bytes = get_size_bytes(shapes, dtypes)
