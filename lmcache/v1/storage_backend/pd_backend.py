@@ -19,6 +19,7 @@ from lmcache.utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
     TORCH_DTYPE_TO_STR_DTYPE,
     CacheEngineKey,
+    parse_cache_key,
 )
 from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.memory_management import (
@@ -914,7 +915,11 @@ class PDBackend(AllocatorBackendInterface):
         already_send_indexes = []
 
         for idx, key_str in enumerate(alloc_request.keys):
-            key = CacheEngineKey.from_string(key_str)
+            # parse_cache_key dispatches to LayerCacheEngineKey when the key
+            # carries a layer_id segment (layerwise PD); falls back to the
+            # flat CacheEngineKey otherwise. Without this dispatch, layerwise
+            # alloc requests raise "Invalid key string" on the receiver side.
+            key = parse_cache_key(key_str)
             if self.contains(key, pin=False):
                 already_send_indexes.append(idx)
                 continue
@@ -1008,7 +1013,9 @@ class PDBackend(AllocatorBackendInterface):
                 cached_indexes = []
                 with self.data_lock:
                     for key_str in query.keys:
-                        key = CacheEngineKey.from_string(key_str)
+                        # See _allocate_and_put: parse_cache_key dispatches to
+                        # the layerwise key form when present.
+                        key = parse_cache_key(key_str)
                         if mem_obj := self.data.get(key, None):
                             cached_keys.append(key_str)
                             cached_indexes.append(mem_obj.meta.address)
@@ -1041,6 +1048,41 @@ class PDBackend(AllocatorBackendInterface):
             mem_obj = self.data.get(key, None)
             assert mem_obj is not None, f"Key {key} not found in local data."
             return mem_obj
+
+    async def batched_get_non_blocking(
+        self,
+        lookup_id: str,
+        keys: list[CacheEngineKey],
+        transfer_spec: Any = None,
+    ) -> list[Optional[MemoryObj]]:
+        """
+        Look up keys that the producer has already pushed into this
+        receiver's local PD buffer.
+
+        Mirrors the contract of AllocatorBackendInterface.batched_get_non_blocking
+        but does not block on remote transfer — PD is push-driven, so by the
+        time the consumer-side cache_engine.retrieve_layer asks for a key it
+        is expected to be present in self.data already (or absent, in which
+        case None is returned and the caller falls back).
+
+        :param lookup_id: Unused; PD is push-driven and has no per-lookup
+            transfer state to track.
+        :param keys: Keys to look up in the local push-filled buffer.
+        :param transfer_spec: Unused on the receiver side; PD has already
+            transferred via the push path before retrieve_layer runs.
+
+        :return: List of MemoryObjs (or None for missing keys), with their
+            ref counts incremented so callers can call ref_count_down when
+            done.
+        """
+        results: list[Optional[MemoryObj]] = []
+        with self.data_lock:
+            for key in keys:
+                mem_obj = self.data.get(key, None)
+                if mem_obj is not None:
+                    mem_obj.ref_count_up()
+                results.append(mem_obj)
+        return results
 
     def remove(
         self,
