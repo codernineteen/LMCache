@@ -647,8 +647,11 @@ class LMCacheEngine:
             assert isinstance(key, CacheEngineKey)
 
             keys_multi_layer = key.split_layers(self.num_layers)
-            # Only check the first layer
-            if self.storage_manager.contains(
+            # Only check the first layer.
+            # Under PD, the receiver still needs an allocation slot and the
+            # proxy still needs a final ProxyNotif, so don't skip on local
+            # hits — let batched_put fan out to the remote side.
+            if not self.config.enable_pd and self.storage_manager.contains(
                 keys_multi_layer[0], self.retrieve_locations
             ):
                 continue
@@ -722,11 +725,20 @@ class LMCacheEngine:
 
             next(mem_obj_generator)
 
+            # Forward transfer_spec into per-layer batched_put so that the PD
+            # backend can route the layerwise KV writes to the receiver. The
+            # non-layerwise store() path already does this; the layerwise
+            # branch dropped the kwarg before this fix.
+            transfer_spec = kwargs.get("transfer_spec", None)
+
             for layer_id in range(self.num_layers):
                 yield
                 next(mem_obj_generator)
                 self.storage_manager.batched_put(
-                    keys[layer_id], memory_objs[layer_id], location=self.store_location
+                    keys[layer_id],
+                    memory_objs[layer_id],
+                    transfer_spec=transfer_spec,
+                    location=self.store_location,
                 )
 
             tot_time = time.perf_counter() - t_start
