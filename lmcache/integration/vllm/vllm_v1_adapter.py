@@ -1044,8 +1044,12 @@ class LMCacheConnectorV1Impl:
                     request.req_id,
                 )
 
-                # TODO (Jiayi): need to make layerwise storing
-                # compatible with disagg spec
+                # Mirror the non-layerwise store() call: pass disagg_spec
+                # through as transfer_spec so the layerwise PD path can
+                # route per-layer batched_put to the receiver. Without
+                # this the layerwise generator's batched_put receives
+                # transfer_spec=None and the PD backend skips the remote
+                # transfer.
                 layerwise_storer = self.lmcache_engine.store_layer(
                     token_ids,
                     mask=store_mask,
@@ -1054,6 +1058,7 @@ class LMCacheConnectorV1Impl:
                     offset=skip_leading_tokens,
                     sync=is_first,
                     req_id=request.req_id,
+                    transfer_spec=request.disagg_spec,
                 )
                 self._layerwise_save_storers[request.req_id] = layerwise_storer
                 if is_first:
@@ -1086,6 +1091,12 @@ class LMCacheConnectorV1Impl:
                     request.req_id, None
                 )
                 if layerwise_storer is not None:
+                    # Mirror the non-layerwise branch (see below): the final
+                    # generator advance must observe is_last_prefill so that
+                    # PDBackend emits ProxyNotif. Without this the proxy
+                    # waits forever for the last-prefill notification.
+                    if request.is_last_prefill and request.disagg_spec is not None:
+                        request.disagg_spec.is_last_prefill = True
                     next(layerwise_storer)
                 # unpin the kv caches according to req_id
                 self.lmcache_engine.lookup_unpin(request.req_id)
