@@ -1046,6 +1046,12 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         )
 
         self.gpu_buffer_allocator = None
+        # Format/shape attrs are populated by _lazy_initialize_buffer on the
+        # first store/retrieve; keep them as explicit attributes so callers
+        # can hasattr/None-check them in either use_gpu mode.
+        self.gpu_kv_format: Optional[Any] = None
+        self.tokens_per_layer: Optional[int] = None
+        self.elements_per_layer: Optional[int] = None
 
         assert "chunk_size" in kwargs, (
             "chunk_size should be provided to create a GPU buffer."
@@ -1107,18 +1113,20 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
 
     def _lazy_initialize_buffer(self, kv_caches):
         """
-        Lazily initialize the GPU buffer allocator if it is not initialized yet.
-        Currently, we use the `kv_caches` (kv cache pointer) to determine
-        the gpu buffer size in gpu connector.
-        Also, the first request might be a bit slower due to buffer creation.
-        """
-        if self.use_gpu and self.gpu_buffer_allocator is None:
-            logger.info("Lazily initializing GPU buffer.")
-            # NOTE (Jiayi): We use the first layer to determine the gpu buffer size.
-            # NOTE (Jiayi): Using the exact number of tokens in the first layer
-            # is okay since fragmentation shouldn't exist in the `gpu_buffer_allocator`
-            # in layerwise mode.
+        Lazily initialize KV format metadata and the GPU buffer allocator.
 
+        Format discovery (gpu_kv_format / tokens_per_layer / elements_per_layer)
+        is required for both the use_gpu=True path (GPU buffer sizing) and
+        the use_gpu=False path (PD direct CPU transfer). Previously this
+        block was gated on use_gpu — under PD with use_gpu=False, downstream
+        batched_to_gpu / batched_from_gpu would AttributeError because the
+        attrs were never set. The format discovery is hoisted out of the
+        use_gpu gate; only the GPUMemoryAllocator allocation stays gated.
+        """
+        if self.gpu_kv_format is None:
+            # NOTE: Using the exact number of tokens in the first layer is
+            # okay since fragmentation shouldn't exist in the
+            # gpu_buffer_allocator in layerwise mode.
             self.gpu_kv_format, kv_caches = normalize_kv_and_discover_format(
                 kv_caches, EngineType.VLLM, layout_hints=self.layout_hints
             )
@@ -1128,6 +1136,8 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
             self.elements_per_layer = get_elements_per_layer(
                 kv_caches, self.gpu_kv_format
             )
+
+        if self.use_gpu and self.gpu_buffer_allocator is None:
             logger.info(
                 f"Lazily initializing GPU buffer (max tokens={self.tokens_per_layer})."
             )
@@ -1237,10 +1247,16 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
                             memory_obj.tensor, non_blocking=True
                         )
                     else:
+                        # Per-chunk direct-CPU path: each memory_obj.tensor
+                        # holds (end - start) tokens for this chunk, so it
+                        # must be paired with the matching slot_mapping
+                        # slice — using slot_mapping_full would write past
+                        # this chunk's tail and corrupt later chunks' GPU
+                        # slots.
                         lmc_ops.single_layer_kv_transfer(
                             memory_obj.tensor,
                             self.kvcaches[layer_id],
-                            slot_mapping_full,
+                            slot_mapping[start:end],
                             lmc_ops.TransferDirection.H2D,
                             self.gpu_kv_format,
                             token_major=True,
