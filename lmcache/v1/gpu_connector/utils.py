@@ -9,11 +9,14 @@
 # Standard
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     Optional,
+    Protocol,
     TypedDict,
     Union,
     cast,
+    runtime_checkable,
 )
 
 # Third Party
@@ -158,9 +161,39 @@ def need_gpu_interm_buffer(lmcache_config: LMCacheEngineConfig):
         return True
 
 
-def assert_layerwise_gpu_connector(gpu_connector: "GPUConnectorInterface"):
+@runtime_checkable
+class LayerwiseGPUConnectorProtocol(Protocol):
     """
-    Assert that a GPU Connector is a layerwise connector.
+    Structural type for GPU connectors that implement the layerwise
+    contract.
+
+    External hardware backends can satisfy this Protocol without
+    inheriting from any built-in connector class, which lets
+    assert_layerwise_gpu_connector accept them without an upstream code
+    change. The methods listed are exactly the ones cache_engine's
+    layerwise store/retrieve loops invoke; adding methods here is a
+    public-API change.
+    """
+
+    def from_gpu(self, *args: Any, **kwargs: Any) -> Any: ...
+    def to_gpu(self, *args: Any, **kwargs: Any) -> Any: ...
+    def batched_from_gpu(self, *args: Any, **kwargs: Any) -> Any: ...
+    def batched_to_gpu(self, *args: Any, **kwargs: Any) -> Any: ...
+    def get_shape(self, *args: Any, **kwargs: Any) -> Any: ...
+    def _lazy_initialize_buffer(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+def assert_layerwise_gpu_connector(gpu_connector: "GPUConnectorInterface") -> None:
+    """
+    Validate that a GPU connector implements the layerwise contract.
+
+    Built-in connectors pass through an isinstance fast-path (zero behavior
+    change for existing users); anything else is checked against
+    LayerwiseGPUConnectorProtocol so third-party hardware backends only
+    need to provide the methods cache_engine actually calls.
+
+    :raises TypeError: if gpu_connector neither matches a built-in
+        layerwise class nor satisfies LayerwiseGPUConnectorProtocol.
     """
     # Import at runtime to avoid circular dependency
     # First Party
@@ -173,7 +206,7 @@ def assert_layerwise_gpu_connector(gpu_connector: "GPUConnectorInterface"):
         VLLMPagedMemLayerwiseXPUConnector,
     )
 
-    assert isinstance(
+    if isinstance(
         gpu_connector,
         (
             VLLMPagedMemLayerwiseGPUConnector,
@@ -181,7 +214,16 @@ def assert_layerwise_gpu_connector(gpu_connector: "GPUConnectorInterface"):
             SGLangLayerwiseGPUConnector,
             VLLMPagedMemLayerwiseXPUConnector,
         ),
-    )
+    ):
+        return
+
+    if not isinstance(gpu_connector, LayerwiseGPUConnectorProtocol):
+        raise TypeError(
+            f"gpu_connector {type(gpu_connector).__name__} does not "
+            "implement the layerwise contract (from_gpu, to_gpu, "
+            "batched_from_gpu, batched_to_gpu, get_shape, "
+            "_lazy_initialize_buffer)."
+        )
 
 
 def get_gpu_kv_shape_description(gpu_kv_format: "lmc_ops.GPUKVFormat") -> str:
